@@ -124,6 +124,9 @@ const EXPLORER_URL = "https://explorer-test.qday.info";
 const TOKEN_ADDRESS = "0x456569838f1d43009A91ebA4263147Afd7233483";
 const TOKEN_DECIMALS = 6;
 const DEFAULT_CONTRACT = "0xaEd0EBf4B742eC853a8E50b87d1905a2680e9935";
+const DEPLOYMENT_BLOCK = 3554323;
+const LOG_CHUNK_SIZE = 1000;
+const LOG_BATCH_SIZE = 12;
 
 // ---- ABIs ----
 const ERC20_ABI = [
@@ -143,6 +146,7 @@ let account = null;
 let escrow = null;        // read/write contract (connected to signer when available)
 let token = null;
 let contractAddress = DEFAULT_CONTRACT;
+let eventCache = { contract: null, scannedTo: -1, map: {} };
 
 // ---- DOM helpers ----
 const $ = (id) => document.getElementById(id);
@@ -255,26 +259,58 @@ async function refreshInvoices() {
     // Live Aevum Testnet cannot execute getInvoice() (the chain rejects the
     // MCOPY opcode the compiler uses to return the struct's string field),
     // so rebuild the list from events when the direct read fails.
-    let eventMap = null;
-    async function invoiceFromEvents(id) {
-      if (!eventMap) {
-        eventMap = {};
-        const created = await escrow.queryFilter(escrow.filters.InvoiceCreated());
-        for (const e of created) {
-          eventMap[Number(e.args.id)] = {
-            payer: e.args.payer, payee: e.args.payee, amount: e.args.amount,
-            deadline: e.args.deadline, status: 0,
-            description: "(not readable on this chain)",
-          };
-        }
-        for (const e of await escrow.queryFilter(escrow.filters.InvoiceReleased())) {
-          if (eventMap[Number(e.args.id)]) eventMap[Number(e.args.id)].status = 1;
-        }
-        for (const e of await escrow.queryFilter(escrow.filters.InvoiceRefunded())) {
-          if (eventMap[Number(e.args.id)]) eventMap[Number(e.args.id)].status = 2;
-        }
+    async function loadEventMap() {
+      const latest = await readProvider.getBlockNumber();
+      if (eventCache.contract !== contractAddress) {
+        eventCache = { contract: contractAddress, scannedTo: -1, map: {} };
       }
-      return eventMap[id] || null;
+      const start = eventCache.scannedTo >= 0
+        ? eventCache.scannedTo + 1
+        : (contractAddress === DEFAULT_CONTRACT ? DEPLOYMENT_BLOCK : Math.max(0, latest - 200000));
+      if (start > latest) return eventCache.map;
+      const topics = [
+        escrow.interface.getEvent("InvoiceCreated").topicHash,
+        escrow.interface.getEvent("InvoiceReleased").topicHash,
+        escrow.interface.getEvent("InvoiceRefunded").topicHash,
+      ];
+      const windows = [];
+      for (let from = start; from <= latest; from += LOG_CHUNK_SIZE) {
+        windows.push([from, Math.min(from + LOG_CHUNK_SIZE - 1, latest)]);
+      }
+      for (let i = 0; i < windows.length; i += LOG_BATCH_SIZE) {
+        const batch = windows.slice(i, i + LOG_BATCH_SIZE);
+        const results = await Promise.all(batch.map(([fromBlock, toBlock]) => readProvider.getLogs({
+          address: contractAddress,
+          fromBlock,
+          toBlock,
+          topics: [topics],
+        })));
+        for (const logs of results) {
+          for (const log of logs) {
+            let parsed;
+            try { parsed = escrow.interface.parseLog(log); } catch (e) { continue; }
+            if (!parsed) continue;
+            const id = Number(parsed.args.id);
+            if (parsed.name === "InvoiceCreated") {
+              eventCache.map[id] = {
+                payer: parsed.args.payer, payee: parsed.args.payee, amount: parsed.args.amount,
+                deadline: parsed.args.deadline, status: 0,
+                description: "(not readable on this chain)",
+              };
+            } else if (parsed.name === "InvoiceReleased" && eventCache.map[id]) {
+              eventCache.map[id].status = 1;
+            } else if (parsed.name === "InvoiceRefunded" && eventCache.map[id]) {
+              eventCache.map[id].status = 2;
+            }
+          }
+        }
+        eventCache.scannedTo = batch[batch.length - 1][1];
+      }
+      return eventCache.map;
+    }
+    async function invoiceFromEvents(id) {
+      const map = await loadEventMap();
+      return map[id] || null;
     }
     // Newest first.
     for (let i = Number(count) - 1; i >= 0; i--) {
