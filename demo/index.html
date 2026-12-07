@@ -147,6 +147,29 @@ let escrow = null;        // read/write contract (connected to signer when avail
 let token = null;
 let contractAddress = DEFAULT_CONTRACT;
 let eventCache = { contract: null, scannedTo: -1, map: {} };
+const EVENT_CACHE_KEY = "aevum-event-cache-v1";
+try {
+  const saved = JSON.parse(localStorage.getItem(EVENT_CACHE_KEY) || "null");
+  if (saved && saved.map) {
+    eventCache = { contract: saved.contract, scannedTo: saved.scannedTo, map: {} };
+    for (const id of Object.keys(saved.map)) {
+      const e = saved.map[id];
+      eventCache.map[id] = { payer: e.payer, payee: e.payee, amount: BigInt(e.amount),
+        deadline: BigInt(e.deadline), status: e.status, description: e.description };
+    }
+  }
+} catch (e) { /* cache is an optimization only */ }
+function saveEventCache() {
+  try {
+    const out = { contract: eventCache.contract, scannedTo: eventCache.scannedTo, map: {} };
+    for (const id of Object.keys(eventCache.map)) {
+      const e = eventCache.map[id];
+      out.map[id] = { payer: e.payer, payee: e.payee, amount: String(e.amount),
+        deadline: String(e.deadline), status: e.status, description: e.description };
+    }
+    localStorage.setItem(EVENT_CACHE_KEY, JSON.stringify(out));
+  } catch (e) { /* ignore storage failures */ }
+}
 
 // ---- DOM helpers ----
 const $ = (id) => document.getElementById(id);
@@ -255,7 +278,7 @@ async function refreshInvoices() {
       listEl.innerHTML = '<p class="muted">No invoices yet. Create the first one above.</p>';
       return;
     }
-    listEl.innerHTML = "";
+    let firstCard = true;
     // Live Aevum Testnet cannot execute getInvoice() (the chain rejects the
     // MCOPY opcode the compiler uses to return the struct's string field),
     // so rebuild the list from events when the direct read fails.
@@ -305,7 +328,10 @@ async function refreshInvoices() {
           }
         }
         eventCache.scannedTo = batch[batch.length - 1][1];
+        $("invoice-count-label").textContent = Number(count) + " invoice(s) on-chain. Scanning events… block " + eventCache.scannedTo + " / " + latest;
       }
+      $("invoice-count-label").textContent = Number(count) + " invoice(s) on-chain.";
+      saveEventCache();
       return eventCache.map;
     }
     async function invoiceFromEvents(id) {
@@ -357,7 +383,11 @@ async function refreshInvoices() {
         note.textContent = "Refund becomes available after the deadline passes.";
         card.appendChild(note);
       }
+      if (firstCard) { listEl.innerHTML = ""; firstCard = false; }
       listEl.appendChild(card);
+    }
+    if (firstCard) {
+      listEl.innerHTML = '<p class="muted">No invoices could be read yet. Try Refresh invoices.</p>';
     }
   } catch (err) {
     listEl.innerHTML = '<p class="muted">Could not load invoices.</p>';
